@@ -1,31 +1,87 @@
-import re
-import os
-import sys
+# bot.py — Telegraph пирожки. Один файл, всё в одном.
+# Запуск: pip install aiogram aiohttp aiosqlite apscheduler  &&  python bot.py
+
+import asyncio
 import json
-import time
+import logging
 import random
-import requests
-import urllib3
-from urllib.parse import urlparse
+import re
+import secrets
+from datetime import datetime, timedelta
+from typing import Optional, Callable, Awaitable, Tuple, List
 
-# Disable SSL warning messages due to certificate mismatch with NAT64 IP addresses
-urllib3.disable_warnings(urllib3.exceptions.InsecureRequestWarning)
+import aiohttp
+import aiosqlite
+from aiogram import Bot, Dispatcher, F, Router
+from aiogram.client.default import DefaultBotProperties
+from aiogram.enums import ParseMode
+from aiogram.exceptions import TelegramBadRequest
+from aiogram.filters import Command, CommandStart
+from aiogram.fsm.context import FSMContext
+from aiogram.fsm.state import State, StatesGroup
+from aiogram.fsm.storage.memory import MemoryStorage
+from aiogram.types import (
+    CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, Message,
+    PreCheckoutQuery,
+)
+from apscheduler.schedulers.asyncio import AsyncIOScheduler
 
-# ================= CONFIGURATION (НАСТРОЙКА) =================
-# Добавьте ваши прокси в этот список. Каждая прокси должна быть в кавычках и разделена запятой.
-# Поддерживаемые форматы:
-#  - IPv4: "ip:port" или "ip:port:user:pass"
-#  - IPv6: "[2001:db8::1]:port" или "[2001:db8::1]:port:user:pass"
-#  - Полная ссылка: "http://user:pass@ip:port"
+
+# =====================================================================
+#                            КОНФИГ
+# =====================================================================
+
+MAIN_BOT_TOKEN  = ""
+STARS_BOT_TOKEN = ""
+ADMIN_IDS       = [61916459]
+
+CRYPTO_BOT_TOKEN   = "PUT_CRYPTO_BOT_TOKEN_HERE"
+CRYPTO_BOT_API_URL = "https://pay.crypt.bot/api"   # testnet: https://testnet-pay.crypt.bot/api
+
+PRICES_USD   = {"day": 1,  "forever": 3}
+PRICES_STARS = {"day": 60, "forever": 220}
+PLAN_LABELS  = {"day": "На сутки", "forever": "Навсегда"}
+
+COOLDOWN_MINUTES        = 300
+CHECKER_INTERVAL_HOURS  = 5
+CHECKER_MAX_CHECKS      = 15
+BROADCAST_MIN_DELAY     = 3
+BROADCAST_MAX_DELAY     = 20
+REQUEST_TIMEOUT         = 12
+
+DB_PATH = "minao.db"
+
+NAT64_TELEGRAPH_IP      = "[2a01:4f9:c010:3f02:64::959a:a40d]"
+DELETED_SIGNATURE_PARTS = ("<h1>404</h1>", "Page does not exist")
+
 PROXIES = [
-"ip:port:user:pass", #Вставить свои прокси
-"ip:port:user:pass",
-"ip:port:user:pass",
-"ip:port:user:pass"
-]
-# =============================================================
+"[2001:db8::1]:port:user:pass",
+"[2001:db8::1]:port:user:pass"
+] # == ПОВСТАВЛЯЙ СВОИ КУПЛЕННЫЕ ПРОКСИ!
 
-# Словарь со списками комментариев для каждой причины жалобы
+DEFAULT_INFO_TEXT = (
+    "🥟 <b>Telegraph пирожки</b>\n\n"
+    "Бот для доставки пирожков на статьи Telegraph:\n\n"
+    "-- Подписка на сутки или навсегда\n"
+    "-- Оплата CryptoBot или Telegram Stars\n"
+    "-- Автоматический мониторинг: бот сообщит, когда статью «накормили»\n\n"
+    "🛠️ <b>Бота разработал @minao</b>\n\n"
+    "<blockquote>⚡ <b>Наш бот Open-Source исходный код есть <a href='https://github.com/minaoG/Telegraph-Mass-Reporter-'>на GitHub!</a></b></blockquote>"
+)
+
+REASONS = {
+    "1": ("violence",         "Violence"),
+    "2": ("childabuse",       "Child Abuse"),
+    "3": ("copyright",        "Copyright"),
+    "4": ("illegal_drugs",    "Прайс / Illegal Drugs"),
+    "5": ("personal_details", "Personal Details"),
+    "6": ("other",            "Other"),
+    "7": ("scam",             "Скам-мануалы"),
+}
+
+# >>> ВАЖНО <<<
+# Полный COMMENTS_DICT уже есть в твоём report.py (3 ключа × ~200 строк).
+# Скопируй его сюда целиком, заменив заглушки ниже.
 COMMENTS_DICT = {
     # Причина: "Прайс" / "Illegal Drugs" — отправляется как "other"
     "price": [
@@ -640,8 +696,412 @@ COMMENTS_DICT = {
     ],
 }
 
-def get_random_comment(reason_value, user_comment=None):
-    """Returns a random choice from COMMENTS_DICT based on the complaint reason."""
+
+# =====================================================================
+#                            ЛОГИРОВАНИЕ
+# =====================================================================
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s [%(levelname)s] %(name)s: %(message)s",
+)
+log = logging.getLogger("pyroshkee")
+
+
+# =====================================================================
+#                            БАЗА ДАННЫХ
+# =====================================================================
+
+async def init_db():
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS users (
+                user_id INTEGER PRIMARY KEY,
+                subscription_expires_at TEXT,
+                last_pie_sent_at TEXT
+            )""")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS article_checks (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                user_id INTEGER NOT NULL,
+                url TEXT NOT NULL,
+                check_count INTEGER NOT NULL DEFAULT 0,
+                created_at TEXT NOT NULL
+            )""")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS payments (
+                invoice_id TEXT PRIMARY KEY,
+                user_id INTEGER NOT NULL,
+                source TEXT NOT NULL,
+                plan TEXT NOT NULL,
+                status TEXT NOT NULL DEFAULT 'pending',
+                created_at TEXT NOT NULL,
+                pay_url TEXT,
+                message_id INTEGER
+            )""")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS settings (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            )""")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS required_channels (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                title      TEXT    NOT NULL,
+                url        TEXT    NOT NULL,
+                chat_id    TEXT    NOT NULL,
+                is_active  INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT    NOT NULL DEFAULT (datetime('now')),
+                added_by   INTEGER
+            )""")
+        await db.execute("""
+            CREATE TABLE IF NOT EXISTS broadcast_logs (
+                id         INTEGER PRIMARY KEY AUTOINCREMENT,
+                admin_id   INTEGER NOT NULL,
+                total      INTEGER NOT NULL,
+                success    INTEGER NOT NULL,
+                failed     INTEGER NOT NULL,
+                created_at TEXT    NOT NULL DEFAULT (datetime('now'))
+            )""")
+        await db.execute(
+            "INSERT OR IGNORE INTO settings (key, value) VALUES (?, ?)",
+            ("info_text", DEFAULT_INFO_TEXT),
+        )
+        await db.commit()
+
+
+async def ensure_user(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("INSERT OR IGNORE INTO users (user_id) VALUES (?)", (user_id,))
+        await db.commit()
+
+
+async def is_subscribed(user_id: int) -> bool:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT subscription_expires_at FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+    if not row or not row[0]:
+        return False
+    try:
+        return datetime.fromisoformat(row[0]) > datetime.utcnow()
+    except ValueError:
+        return False
+
+
+async def _get_expires(user_id: int) -> Optional[datetime]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT subscription_expires_at FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+    if not row or not row[0]:
+        return None
+    try:
+        return datetime.fromisoformat(row[0])
+    except ValueError:
+        return None
+
+
+async def grant_subscription(user_id: int, plan: str):
+    await ensure_user(user_id)
+    now = datetime.utcnow()
+    base = max(await _get_expires(user_id) or now, now)
+    if plan == "day":
+        new_expires = base + timedelta(days=1)
+    elif plan == "forever":
+        new_expires = datetime(9999, 12, 31)
+    else:
+        raise ValueError(f"Unknown plan: {plan}")
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET subscription_expires_at = ? WHERE user_id = ?",
+            (new_expires.isoformat(), user_id))
+        await db.commit()
+
+
+async def revoke_subscription(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET subscription_expires_at = NULL WHERE user_id = ?",
+            (user_id,))
+        await db.commit()
+
+
+async def set_last_pie_sent(user_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE users SET last_pie_sent_at = ? WHERE user_id = ?",
+            (datetime.utcnow().isoformat(), user_id))
+        await db.commit()
+
+
+async def cooldown_remaining(user_id: int) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT last_pie_sent_at FROM users WHERE user_id = ?", (user_id,))
+        row = await cur.fetchone()
+    if not row or not row[0]:
+        return 0
+    try:
+        last = datetime.fromisoformat(row[0])
+    except ValueError:
+        return 0
+    remain = COOLDOWN_MINUTES * 60 - (datetime.utcnow() - last).total_seconds()
+    return int(remain) if remain > 0 else 0
+
+
+async def add_article_check(user_id: int, url: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO article_checks (user_id, url, check_count, created_at) "
+            "VALUES (?, ?, 0, ?)",
+            (user_id, url, datetime.utcnow().isoformat()))
+        await db.commit()
+
+
+async def list_article_checks() -> List[Tuple[int, int, str, int]]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT id, user_id, url, check_count FROM article_checks")
+        return await cur.fetchall()
+
+
+async def increment_check(check_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE article_checks SET check_count = check_count + 1 WHERE id = ?",
+            (check_id,))
+        await db.commit()
+
+
+async def delete_check(check_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute("DELETE FROM article_checks WHERE id = ?", (check_id,))
+        await db.commit()
+
+
+async def create_payment(invoice_id: str, user_id: int, source: str,
+                         plan: str, pay_url: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT OR REPLACE INTO payments "
+            "(invoice_id, user_id, source, plan, status, created_at, pay_url) "
+            "VALUES (?, ?, ?, ?, 'pending', ?, ?)",
+            (invoice_id, user_id, source, plan,
+             datetime.utcnow().isoformat(), pay_url))
+        await db.commit()
+
+
+async def set_payment_message(invoice_id: str, message_id: int):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE payments SET message_id = ? WHERE invoice_id = ?",
+            (message_id, invoice_id))
+        await db.commit()
+
+
+async def get_payment(invoice_id: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT invoice_id, user_id, source, plan, status, pay_url, message_id "
+            "FROM payments WHERE invoice_id = ?", (invoice_id,))
+        return await cur.fetchone()
+
+
+async def mark_payment_paid(invoice_id: str):
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "UPDATE payments SET status = 'paid' WHERE invoice_id = ?",
+            (invoice_id,))
+        await db.commit()
+
+
+async def get_info_text() -> str:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT value FROM settings WHERE key = 'info_text'")
+        row = await cur.fetchone()
+    return row[0] if row else DEFAULT_INFO_TEXT
+
+
+# ---- required channels (OP) ----
+
+async def required_channels_get(active_only: bool = True) -> List[dict]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        db.row_factory = aiosqlite.Row
+        if active_only:
+            cur = await db.execute(
+                "SELECT * FROM required_channels WHERE is_active=1 ORDER BY id")
+        else:
+            cur = await db.execute(
+                "SELECT * FROM required_channels ORDER BY id")
+        rows = await cur.fetchall()
+    return [dict(r) for r in rows]
+
+
+async def required_channel_add(title: str, url: str, chat_id: str,
+                               added_by: Optional[int]) -> int:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "INSERT INTO required_channels(title, url, chat_id, is_active, added_by) "
+            "VALUES (?,?,?,1,?)",
+            (title, url, chat_id, added_by))
+        await db.commit()
+        return cur.lastrowid
+
+
+async def required_channel_delete(channel_id: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "DELETE FROM required_channels WHERE id=?", (channel_id,))
+        await db.commit()
+
+
+async def required_channel_toggle(channel_id: int) -> Optional[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute(
+            "SELECT is_active FROM required_channels WHERE id=?", (channel_id,))
+        row = await cur.fetchone()
+        if not row:
+            return None
+        new_v = 0 if row[0] else 1
+        await db.execute(
+            "UPDATE required_channels SET is_active=? WHERE id=?",
+            (new_v, channel_id))
+        await db.commit()
+        return new_v
+
+
+# ---- broadcast ----
+
+async def broadcast_log_add(admin_id: int, total: int,
+                            success: int, failed: int) -> None:
+    async with aiosqlite.connect(DB_PATH) as db:
+        await db.execute(
+            "INSERT INTO broadcast_logs(admin_id,total,success,failed) "
+            "VALUES (?,?,?,?)",
+            (admin_id, total, success, failed))
+        await db.commit()
+
+
+async def list_all_user_ids() -> List[int]:
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT user_id FROM users")
+        rows = await cur.fetchall()
+    return [r[0] for r in rows]
+
+
+# ---- OP gate ----
+
+def _channel_chat_arg(value: str):
+    """'-1001234' → int; '@name' / 'name' → '@name'."""
+    v = (value or "").strip()
+    if not v:
+        return v
+    try:
+        return int(v)
+    except Exception:
+        return v if v.startswith("@") else "@" + v
+
+
+async def check_user_subscriptions(bot: Bot, user_id: int
+                                   ) -> Tuple[bool, List[dict]]:
+    chans = await required_channels_get(active_only=True)
+    if not chans:
+        return True, []
+    missing: List[dict] = []
+    for ch in chans:
+        target = _channel_chat_arg(ch["chat_id"])
+        ok = False
+        try:
+            member = await bot.get_chat_member(target, user_id)
+            status = getattr(member, "status", None)
+            status_str = getattr(status, "value", status)
+            if status_str in ("creator", "administrator", "member", "owner"):
+                ok = True
+        except Exception as e:
+            log.info(f"check_subscription({target},{user_id}): {e}")
+        if not ok:
+            missing.append(ch)
+    return (not missing), missing
+
+
+def render_op_screen(missing: List[dict]) -> Tuple[str, InlineKeyboardMarkup]:
+    text = (
+        "📢 <b>Подпишитесь на наших спонсоров</b>\n\n"
+        "Чтобы пользоваться ботом, подпишитесь на каналы ниже,\n"
+        "затем нажмите «Проверить подписку»."
+    )
+    rows = [[InlineKeyboardButton(text=ch["title"], url=ch["url"])] for ch in missing]
+    rows.append([InlineKeyboardButton(text="✅ Проверить подписку",
+                                      callback_data="subs:check")])
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+# =====================================================================
+#                         CORE: report_page (async)
+# =====================================================================
+
+def generate_random_user_agent() -> str:
+    os_profiles = [
+        "Windows NT 10.0; Win64; x64",
+        "Windows NT 11.0; Win64; x64",
+        "Macintosh; Intel Mac OS X 10_15_7",
+        "X11; Linux x86_64",
+    ]
+    selected_os = random.choice(os_profiles)
+    chrome_major = random.randint(115, 125)
+    chrome_version = f"{chrome_major}.0.{random.randint(5000,6400)}.{random.randint(100,199)}"
+    wk = "537.36"
+    bt = random.choice(["chrome", "firefox", "edge"])
+    if bt == "chrome":
+        return (f"Mozilla/5.0 ({selected_os}) AppleWebKit/{wk} (KHTML, like Gecko) "
+                f"Chrome/{chrome_version} Safari/{wk}")
+    if bt == "firefox":
+        ff = f"{random.randint(115,125)}.0"
+        return (f"Mozilla/5.0 ({selected_os.replace('Win64; x64', '')}; rv:{ff}) "
+                f"Gecko/20100101 Firefox/{ff}")
+    edge = f"{chrome_major}.0.{random.randint(2000,2500)}.{random.randint(40,90)}"
+    return (f"Mozilla/5.0 ({selected_os}) AppleWebKit/{wk} (KHTML, like Gecko) "
+            f"Chrome/{chrome_version} Safari/{wk} Edg/{edge}")
+
+
+def parse_proxy_line(line: str) -> Optional[str]:
+    line = line.strip()
+    if not line or line.startswith("#"):
+        return None
+    protocol = "http"
+    if "://" in line:
+        protocol, line = line.split("://", 1)
+    if "@" in line:
+        creds, host_port = line.rsplit("@", 1)
+        return f"{protocol}://{creds}@{host_port}"
+    if line.startswith("["):
+        ip, _, rest = line.partition("]")
+        ip += "]"
+        parts = rest.strip(":").split(":")
+        if len(parts) == 1:
+            return f"{protocol}://{ip}:{parts[0]}"
+        if len(parts) == 3:
+            port, u, p = parts
+            return f"{protocol}://{u}:{p}@{ip}:{port}"
+        return None
+    parts = line.split(":")
+    if len(parts) == 2:
+        return f"{protocol}://{line}"
+    if len(parts) == 4:
+        ip, port, u, p = parts
+        return f"{protocol}://{u}:{p}@{ip}:{port}"
+    if line.startswith(("http", "socks")):
+        return line
+    return f"{protocol}://{line}"
+
+
+def load_parsed_proxies() -> List[str]:
+    return [p for p in (parse_proxy_line(x) for x in PROXIES) if p]
+
+
+def get_random_comment(reason_value: str, user_comment: Optional[str] = None) -> str:
     if reason_value == "personal_details":
         pool = COMMENTS_DICT.get("personal_details", [])
     elif reason_value == "illegal_drugs":
@@ -650,337 +1110,1180 @@ def get_random_comment(reason_value, user_comment=None):
         pool = COMMENTS_DICT.get("scam", [])
     else:
         pool = []
+    chosen = random.choice(pool) if pool else "Жалоба на контент страницы"
+    return f"{chosen} ({user_comment})" if user_comment else chosen
 
-    if not pool:
-        pool = ["Жалоба на контент страницы"]
 
-    chosen = random.choice(pool)
-
-    if user_comment:
-        return f"{chosen} ({user_comment})"
-    return chosen
-
-# ANSI terminal colors for beautiful output
-class Colors:
-    GREEN = '\033[92m'
-    RED = '\033[91m'
-    YELLOW = '\033[93m'
-    BLUE = '\033[94m'
-    CYAN = '\033[96m'
-    MAGENTA = '\033[95m'
-    BOLD = '\033[1m'
-    UNDERLINE = '\033[4m'
-    END = '\033[0m'
-
-REASONS = {
-    "1": ("violence", "Violence (Насилие)"),
-    "2": ("childabuse", "Child Abuse (Детское насилие)"),
-    "3": ("copyright", "Copyright (Нарушение авторских прав)"),
-    "4": ("illegal_drugs", "Illegal Drugs / Прайс (Нелегальные товары)"),
-    "5": ("personal_details", "Personal Details (Слив личных данных / Doxxing)"),
-    "6": ("other", "Other (Другое)"),
-    "7": ("scam", "Scam Manuals (Скам-мануалы / Схемы мошенничества)"),
-}
-
-def generate_random_user_agent():
-    """Generates a realistic, randomized modern browser User-Agent string."""
-    os_profiles = [
-        "Windows NT 10.0; Win64; x64",
-        "Windows NT 11.0; Win64; x64",
-        "Macintosh; Intel Mac OS X 10_15_7",
-        "X11; Linux x86_64"
-    ]
-    selected_os = random.choice(os_profiles)
-    
-    chrome_major = random.randint(115, 125)
-    chrome_build = random.randint(5000, 6400)
-    chrome_patch = random.randint(100, 199)
-    chrome_version = f"{chrome_major}.0.{chrome_build}.{chrome_patch}"
-    
-    webkit_version = "537.36"
-    browser_type = random.choice(["chrome", "firefox", "edge"])
-    
-    if browser_type == "chrome":
-        return f"Mozilla/5.0 ({selected_os}) AppleWebKit/{webkit_version} (KHTML, like Gecko) Chrome/{chrome_version} Safari/{webkit_version}"
-    elif browser_type == "firefox":
-        ff_version = f"{random.randint(115, 125)}.0"
-        return f"Mozilla/5.0 ({selected_os.replace('Win64; x64', '')}; rv:{ff_version}) Gecko/20100101 Firefox/{ff_version}"
-    else:  # Edge
-        edge_version = f"{chrome_major}.0.{random.randint(2000, 2500)}.{random.randint(40, 90)}"
-        return f"Mozilla/5.0 ({selected_os}) AppleWebKit/{webkit_version} (KHTML, like Gecko) Chrome/{chrome_version} Safari/{webkit_version} Edg/{edge_version}"
-
-def parse_proxy_line(line):
-    """Parses standard proxy formats (including IPv6 and credentials) to a requests-compatible URL string."""
-    line = line.strip()
-    if not line or line.startswith("#"):
-        return None
-        
-    protocol = "http"
-    if "://" in line:
-        protocol, line = line.split("://", 1)
-        
-    # Check for user:pass@ip:port (handles both IPv4 and IPv6)
-    if "@" in line:
-        creds, host_port = line.rsplit("@", 1)
-        return f"{protocol}://{creds}@{host_port}"
-        
-    # Handle IPv6 with square brackets [2001:db8::1]
-    if line.startswith("["):
-        parts = line.split("]")
-        ip = parts[0] + "]"
-        rest = parts[1]  # could be ":port" or ":port:user:pass"
-        rest_parts = rest.strip(":").split(":")
-        
-        if len(rest_parts) == 1:  # [ipv6]:port
-            port = rest_parts[0]
-            return f"{protocol}://{ip}:{port}"
-        elif len(rest_parts) == 3:  # [ipv6]:port:user:pass
-            port, user, password = rest_parts
-            return f"{protocol}://{user}:{password}@{ip}:{port}"
-            
-    # Handle standard IPv4 or hostnames
-    else:
-        parts = line.split(":")
-        if len(parts) == 2:  # ip:port
-            return f"{protocol}://{line}"
-        elif len(parts) == 4:  # ip:port:user:pass
-            ip, port, user, password = parts
-            return f"{protocol}://{user}:{password}@{ip}:{port}"
-            
-    if line.startswith("http") or line.startswith("socks"):
-        return line
-    return f"{protocol}://{line}"
-
-def report_page(article_url, reason, comment, proxy_url=None):
-    """Sends a report to Telegraph using the specified proxy (if any)."""
+async def report_page(article_url: str, reason: str, comment: str,
+                      proxy_url: Optional[str] = None) -> Tuple[bool, str]:
     article_url = article_url.strip()
     if not article_url.startswith("http"):
         article_url = "https://" + article_url
-        
-    session = requests.Session()
-    user_agent = generate_random_user_agent()
-    
-    if proxy_url:
-        session.proxies = {
-            "http": proxy_url,
-            "https": proxy_url
-        }
 
-    # NAT64 mapping for telegra.ph IPv4-only domains to work through IPv6 proxies.
-    # 149.154.164.13 mapped to [2a01:4f9:c010:3f02:64::959a:a40d] via nat64.net (Hetzner 3f02 gateway)
-    nat64_telegraph_ip = "[2a01:4f9:c010:3f02:64::959a:a40d]"
-    
-    # Rewrite the target URL using the NAT64 IP so requests go through the IPv6 proxy successfully.
-    # Note: requests must use verify=False because the certificate won't match the IP, 
-    # but we must pass Host: telegra.ph (or edit.telegra.ph) in headers so Nginx routes correctly.
-    
-    # Parse path from the user's article URL
-    path_match = re.search(r'telegra\.ph/([^?#]+)', article_url)
-    if path_match:
-        article_path = path_match.group(1)
-    else:
-        # Fallback to direct path extraction if structure is simpler
-        article_path = article_url.split('/')[-1]
-        
-    nat64_article_url = f"https://{nat64_telegraph_ip}/{article_path}"
+    ua = generate_random_user_agent()
+    path_match = re.search(r"telegra\.ph/([^?#]+)", article_url)
+    article_path = path_match.group(1) if path_match else article_url.split("/")[-1]
+    nat64_url = f"https://{NAT64_TELEGRAPH_IP}/{article_path}"
 
-    headers = {
-        "User-Agent": user_agent,
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+    connector = aiohttp.TCPConnector(ssl=False, force_close=True, enable_cleanup_closed=True)
+
+    page_headers = {
+        "User-Agent": ua,
         "Accept": "text/html,application/xhtml+xml,application/xml;q=0.9,image/webp,*/*;q=0.8",
         "Accept-Language": "en-US,en;q=0.5",
         "Host": "telegra.ph",
-        "Referer": "https://telegra.ph/"
+        "Referer": "https://telegra.ph/",
     }
-
-    proxy_str_display = proxy_url if proxy_url else "Direct connection (No Proxy)"
-    print(f"[{Colors.CYAN}*{Colors.END}] Proxy: {proxy_str_display}")
-
-    # 1. GET Page HTML (using NAT64 mapped IP)
-    try:
-        response = session.get(nat64_article_url, headers=headers, verify=False, timeout=12)
-        response.raise_for_status()
-    except Exception as e:
-        return False, f"GET page failed (NAT64): {str(e)}"
-
-    html = response.text
-
-    # 2. Extract Config
-    t_match = re.search(r'var T\s*=\s*({[^}]+});', html)
-    if not t_match:
-        return False, "Could not find Telegraph config (var T) in page HTML"
-        
-    try:
-        t_data = json.loads(t_match.group(1))
-    except Exception as e:
-        return False, f"Failed to parse config JSON: {str(e)}"
-
-    # Ignore default apiUrl domain and map it to our NAT64 IP, but keep Host header as edit.telegra.ph
-    page_id = t_data.get("pageId")
-    if not page_id:
-        return False, "pageId not found in config"
-
-    # 3. GET report_hash from /check (using NAT64 IP with Host: edit.telegra.ph)
-    check_url = f"https://{nat64_telegraph_ip}/check"
-    check_data = {"page_id": page_id}
-    check_headers = {
-        "User-Agent": user_agent,
+    api_headers_factory = lambda: {
+        "User-Agent": ua,
         "Host": "edit.telegra.ph",
         "Referer": article_url,
         "Origin": "https://telegra.ph",
-        "X-Requested-With": "XMLHttpRequest"
+        "X-Requested-With": "XMLHttpRequest",
     }
 
     try:
-        check_response = session.post(check_url, data=check_data, headers=check_headers, verify=False, timeout=10)
-        check_response.raise_for_status()
-        check_res_json = check_response.json()
+        async with aiohttp.ClientSession(
+                connector=connector, timeout=timeout,
+                cookie_jar=aiohttp.CookieJar(unsafe=True)) as session:
+            try:
+                async with session.get(nat64_url, headers=page_headers,
+                                       proxy=proxy_url, ssl=False) as resp:
+                    if resp.status >= 400:
+                        return False, f"GET page HTTP {resp.status}"
+                    html = await resp.text()
+            except Exception as e:
+                return False, f"GET page failed: {e}"
+
+            t_match = re.search(r"var T\s*=\s*({[^}]+});", html)
+            if not t_match:
+                return False, "var T not found"
+            try:
+                t_data = json.loads(t_match.group(1))
+            except Exception as e:
+                return False, f"config JSON parse: {e}"
+
+            page_id = t_data.get("pageId")
+            if not page_id:
+                return False, "pageId missing"
+
+            try:
+                async with session.post(f"https://{NAT64_TELEGRAPH_IP}/check",
+                                        data={"page_id": page_id},
+                                        headers=api_headers_factory(),
+                                        proxy=proxy_url, ssl=False) as resp:
+                    if resp.status >= 400:
+                        return False, f"/check HTTP {resp.status}"
+                    check_res = await resp.json(content_type=None)
+            except Exception as e:
+                return False, f"/check failed: {e}"
+
+            report_hash = check_res.get("report_hash") if isinstance(check_res, dict) else None
+            if not report_hash:
+                return False, "no report_hash"
+
+            try:
+                async with session.post(f"https://{NAT64_TELEGRAPH_IP}/report",
+                                        data={
+                                            "page_id": page_id,
+                                            "report_hash": report_hash,
+                                            "reason": reason,
+                                            "reason_text": comment,
+                                        },
+                                        headers=api_headers_factory(),
+                                        proxy=proxy_url, ssl=False) as resp:
+                    if resp.status >= 400:
+                        return False, f"/report HTTP {resp.status}"
+                    report_res = await resp.json(content_type=None)
+            except Exception as e:
+                return False, f"/report failed: {e}"
+
+            if report_res is True or (isinstance(report_res, dict) and "error" not in report_res):
+                return True, "OK"
+            err = report_res.get("error", "Unknown") if isinstance(report_res, dict) else str(report_res)
+            return False, f"rejected: {err}"
     except Exception as e:
-        return False, f"POST /check failed (NAT64): {str(e)}"
+        return False, f"unexpected: {e}"
 
-    report_hash = check_res_json.get("report_hash")
-    if not report_hash:
-        return False, "API did not return a report_hash"
 
-    # 4. POST /report (using NAT64 IP with Host: edit.telegra.ph)
-    report_url = f"https://{nat64_telegraph_ip}/report"
-    report_payload = {
-        "page_id": page_id,
-        "report_hash": report_hash,
-        "reason": reason,
-        "reason_text": comment
-    }
-    
-    report_headers = {
-        "User-Agent": user_agent,
-        "Host": "edit.telegra.ph",
-        "Referer": article_url,
-        "Origin": "https://telegra.ph",
-        "X-Requested-With": "XMLHttpRequest"
-    }
-
-    try:
-        report_response = session.post(report_url, data=report_payload, headers=report_headers, verify=False, timeout=12)
-        report_response.raise_for_status()
-        report_result = report_response.json()
-    except Exception as e:
-        return False, f"POST /report failed (NAT64): {str(e)}"
-
-    if report_result is True or (isinstance(report_result, dict) and "error" not in report_result):
-        return True, "Successfully reported"
-    else:
-        err_msg = report_result.get("error", "Unknown error response") if isinstance(report_result, dict) else str(report_result)
-        return False, f"Server rejected: {err_msg}"
-
-def print_banner():
-    os.system('color')  # Enable ANSI escape characters in Windows command prompt
-    banner = f"""
-{Colors.BOLD}{Colors.MAGENTA}============================================================
-           TELEGRA.PH MULTI-PROXY ABUSE REPORTER
-============================================================{Colors.END}
-"""
-    print(banner)
-
-def main():
-    print_banner()
-    
-    # 1. Ask user for article URL
-    article_url = input(f"{Colors.BOLD}Введите ссылку на статью Telegraph:{Colors.END} ").strip()
-    if not article_url:
-        print(f"{Colors.RED}[-] Ошибка: URL статьи не может быть пустым.{Colors.END}")
-        sys.exit(1)
-        
-    # 2. Select reason
-    print(f"\n{Colors.BOLD}Выберите причину жалобы:{Colors.END}")
-    for num, (val, label) in REASONS.items():
-        print(f"  {Colors.YELLOW}{num}.{Colors.END} {label}")
-        
-    choice = input(f"{Colors.BOLD}Введите цифру (1-6):{Colors.END} ").strip()
-    if choice not in REASONS:
-        print(f"{Colors.RED}[-] Неверный выбор.{Colors.END}")
-        sys.exit(1)
-        
-    reason_value, reason_label = REASONS[choice]
-    
-    # 3. Comment
-    comment = input(f"\n{Colors.BOLD}Добавьте комментарий (опционально, нажмите Enter для пропуска):{Colors.END} ").strip()
-    
-    # 4. Load proxies from CONFIGURATION list
-    raw_proxies = PROXIES
-    parsed_proxies = []
-    
-    for p in raw_proxies:
-        parsed = parse_proxy_line(p)
-        if parsed:
-            parsed_proxies.append(parsed)
-            
-    print(f"\n{Colors.CYAN}[*] Загружено прокси из конфигурации кода: {len(parsed_proxies)}{Colors.END}")
-    
-    if not parsed_proxies:
-        print(f"{Colors.YELLOW}[!] В списке PROXIES в коде нет прокси. Запрос будет отправлен напрямую.{Colors.END}")
-        proceed = input("Продолжить без прокси? (y/n): ").strip().lower()
-        if proceed != 'y':
-            print("Отменено пользователем.")
-            sys.exit(0)
-        parsed_proxies = [None]
-        
-    # 5. Run reporting loop
-    success_count = 0
-    error_count = 0
-    run_log = []
-    
-    print(f"\n{Colors.BOLD}{Colors.BLUE}[*] Начинаем рассылку жалоб...{Colors.END}")
-    print("=" * 60)
-    
-    for idx, proxy in enumerate(parsed_proxies):
-        proxy_display = proxy if proxy else "Direct (Без прокси)"
-        print(f"\n{Colors.BOLD}[Жалоба {idx + 1}/{len(parsed_proxies)}]{Colors.END}")
-        
-        # Генерируем уникальный комментарий для каждого прокси из пула в 200 вариантов
-        current_comment = get_random_comment(reason_value, comment)
-        
-        # Прайс и Скам-мануалы отправляются как "other" для обхода фильтрации
-        actual_reason = "other" if reason_value in ("illegal_drugs", "scam") else reason_value
-        success, details = report_page(article_url, actual_reason, current_comment, proxy)
-        
-        if success:
-            success_count += 1
-            print(f"{Colors.GREEN}[✔] УСПЕШНО: Жалоба отправлена{Colors.END}")
-            run_log.append((proxy_display, True, details))
+async def run_broadcast(article_url: str, reason_value: str, user_comment: str,
+                        on_progress: Callable[[int, int, int], Awaitable[None]]) -> Tuple[int, int]:
+    proxies = load_parsed_proxies() or [None]
+    actual_reason = "other" if reason_value in ("illegal_drugs", "scam") else reason_value
+    success = errors = 0
+    for idx, proxy in enumerate(proxies):
+        current_comment = get_random_comment(reason_value, user_comment)
+        ok, details = await report_page(article_url, actual_reason, current_comment, proxy)
+        if ok:
+            success += 1
         else:
-            error_count += 1
-            print(f"{Colors.RED}[❌] ОШИБКА: {details}{Colors.END}")
-            run_log.append((proxy_display, False, details))
-            
-        if idx < len(parsed_proxies) - 1:
-            delay = random.randint(3, 20)
-            print(f"{Colors.YELLOW}[~] Ожидание {delay} сек перед следующей отправкой...{Colors.END}")
-            time.sleep(delay)
+            errors += 1
+            log.info("Pirog failed via %s: %s", proxy, details)
+        try:
+            await on_progress(idx + 1, success, errors)
+        except Exception:
+            log.exception("on_progress failed")
+        if idx < len(proxies) - 1:
+            await asyncio.sleep(random.randint(BROADCAST_MIN_DELAY, BROADCAST_MAX_DELAY))
+    return success, errors
 
-    # 6. Print summary
-    print("\n" + "=" * 60)
-    print(f"               {Colors.BOLD}{Colors.MAGENTA}ОТЧЕТ О РЕЗУЛЬТАТАХ РАБОТЫ{Colors.END}")
-    print("=" * 60)
-    print(f"{Colors.BOLD}Целевая ссылка:{Colors.END} {Colors.UNDERLINE}{article_url}{Colors.END}")
-    print(f"{Colors.BOLD}Выбранная причина:{Colors.END} {reason_label}")
-    print(f"{Colors.BOLD}Комментарий:{Colors.END} {comment if comment else '<без комментария>'}")
-    print("-" * 60)
-    print(f"{Colors.BOLD}Успешно отправлено:{Colors.END} {Colors.GREEN}{success_count}{Colors.END}")
-    print(f"{Colors.BOLD}Ошибок:{Colors.END} {Colors.RED}{error_count}{Colors.END}")
-    print(f"{Colors.BOLD}Всего попыток:{Colors.END} {len(parsed_proxies)}")
-    print("-" * 60)
-    
-    print(f"{Colors.BOLD}Детализация по IP / Прокси:{Colors.END}")
-    for proxy_display, is_success, details in run_log:
-        status_color = Colors.GREEN if is_success else Colors.RED
-        status_symbol = "✔" if is_success else "❌"
-        status_text = "Success" if is_success else "Error"
-        
-        print(f"  [{status_color}{status_symbol}{Colors.END}] {proxy_display:<45} | {status_color}{status_text}{Colors.END} ({details})")
-        
-    print("=" * 60)
+
+# =====================================================================
+#                       ЧЕКЕР (фоновый мониторинг)
+# =====================================================================
+
+async def _checker_fetch(article_url: str, proxy: Optional[str]) -> Optional[str]:
+    if not article_url.startswith("http"):
+        article_url = "https://" + article_url
+    path_match = re.search(r"telegra\.ph/([^?#]+)", article_url)
+    article_path = path_match.group(1) if path_match else article_url.split("/")[-1]
+    nat64_url = f"https://{NAT64_TELEGRAPH_IP}/{article_path}"
+    headers = {
+        "User-Agent": generate_random_user_agent(),
+        "Host": "telegra.ph",
+        "Referer": "https://telegra.ph/",
+    }
+    timeout = aiohttp.ClientTimeout(total=REQUEST_TIMEOUT)
+    connector = aiohttp.TCPConnector(ssl=False)
+    try:
+        async with aiohttp.ClientSession(connector=connector, timeout=timeout) as session:
+            async with session.get(nat64_url, headers=headers,
+                                   proxy=proxy, ssl=False) as resp:
+                return await resp.text()
+    except Exception as e:
+        log.warning("Checker fetch fail for %s: %s", article_url, e)
+        return None
+
+
+def _is_deleted(html: str) -> bool:
+    return all(part in html for part in DELETED_SIGNATURE_PARTS)
+
+
+async def check_articles(bot: Bot):
+    rows = await list_article_checks()
+    if not rows:
+        return
+    proxies = load_parsed_proxies()
+    log.info("Checker: verifying %d articles", len(rows))
+    for check_id, user_id, url, check_count in rows:
+        proxy = random.choice(proxies) if proxies else None
+        html = await _checker_fetch(url, proxy)
+        if html is None:
+            continue
+        if _is_deleted(html):
+            try:
+                await bot.send_message(
+                    user_id,
+                    f"🥟 Мы накормили статью ({url}) пирожками, она больше не существует.")
+            except Exception as e:
+                log.warning("Notify failed for %s: %s", user_id, e)
+            await delete_check(check_id)
+            continue
+        if check_count + 1 >= CHECKER_MAX_CHECKS:
+            await delete_check(check_id)
+        else:
+            await increment_check(check_id)
+
+
+# =====================================================================
+#                            ПЛАТЕЖИ
+# =====================================================================
+
+async def crypto_create_invoice(amount_usd: float, user_id: int, plan: str) -> dict:
+    headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
+    payload = {
+        "asset": "USDT",
+        "amount": str(amount_usd),
+        "description": f"Telegraph пирожки — {PLAN_LABELS[plan]}",
+        "payload": json.dumps({"user_id": user_id, "plan": plan}),
+        "expires_in": 3600,
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.post(f"{CRYPTO_BOT_API_URL}/createInvoice",
+                                headers=headers, json=payload, timeout=15) as resp:
+            data = await resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("error") or "createInvoice failed")
+    return data["result"]
+
+
+async def crypto_check_paid(invoice_id: str) -> bool:
+    headers = {"Crypto-Pay-API-Token": CRYPTO_BOT_TOKEN}
+    params = {"invoice_ids": invoice_id}
+    async with aiohttp.ClientSession() as session:
+        async with session.get(f"{CRYPTO_BOT_API_URL}/getInvoices",
+                               headers=headers, params=params, timeout=15) as resp:
+            data = await resp.json()
+    if not data.get("ok"):
+        return False
+    items = data["result"].get("items", [])
+    return bool(items) and items[0].get("status") == "paid"
+
+
+async def stars_create_invoice_link(title: str, description: str,
+                                    payload: str, stars_amount: int) -> str:
+    url = f"https://api.telegram.org/bot{STARS_BOT_TOKEN}/createInvoiceLink"
+    body = {
+        "title": title,
+        "description": description,
+        "payload": payload,
+        "provider_token": "",
+        "currency": "XTR",
+        "prices": [{"label": title, "amount": stars_amount}],
+    }
+    async with aiohttp.ClientSession() as session:
+        async with session.post(url, json=body, timeout=15) as resp:
+            data = await resp.json()
+    if not data.get("ok"):
+        raise RuntimeError(data.get("description") or "createInvoiceLink failed")
+    return data["result"]
+
+
+# =====================================================================
+#                          UI (клавиатуры)
+# =====================================================================
+
+def main_menu_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [
+            InlineKeyboardButton(text="🥟 Отправить пирожки", callback_data="send_pies"),
+            InlineKeyboardButton(text="💳 Купить подписку", callback_data="buy")
+        ],
+        [
+            InlineKeyboardButton(text="ℹ️ Информация", callback_data="info")
+        ]
+    ])
+
+
+def buy_plan_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(
+            text=f"На сутки — {PRICES_USD['day']}$ / {PRICES_STARS['day']}⭐",
+            callback_data="plan:day")],
+        [InlineKeyboardButton(
+            text=f"Навсегда — {PRICES_USD['forever']}$ / {PRICES_STARS['forever']}⭐",
+            callback_data="plan:forever")],
+        [InlineKeyboardButton(text="← Назад", callback_data="back_main")],
+    ])
+
+
+def payment_method_kb(plan: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text=f"CryptoBot — {PRICES_USD[plan]}$",
+                              callback_data=f"pay:crypto:{plan}")],
+        [InlineKeyboardButton(text=f"Telegram Stars — {PRICES_STARS[plan]}⭐",
+                              callback_data=f"pay:stars:{plan}")],
+        [InlineKeyboardButton(text="← Назад", callback_data="buy")],
+    ])
+
+
+def check_payment_kb(invoice_id: str, pay_url: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="💰 Оплатить",  url=pay_url)],
+        [InlineKeyboardButton(text="✅ Я оплатил", callback_data=f"check:{invoice_id}")],
+        [InlineKeyboardButton(text="✖️ Отмена",    callback_data="back_main")],
+    ])
+
+
+def reasons_kb() -> InlineKeyboardMarkup:
+    rows = [[InlineKeyboardButton(text=label, callback_data=f"reason:{val}")]
+            for _, (val, label) in REASONS.items()]
+    rows.append([InlineKeyboardButton(text="✖️ Отмена", callback_data="back_main")])
+    return InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def to_main_kb() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="← В меню", callback_data="back_main")],
+    ])
+
+
+def format_cooldown(seconds: int) -> str:
+    h, rem = divmod(seconds, 3600)
+    m, s = divmod(rem, 60)
+    if h: return f"{h}ч {m}м {s}с"
+    if m: return f"{m}м {s}с"
+    return f"{s}с"
+
+
+# =====================================================================
+#                              FSM
+# =====================================================================
+
+class PieFlow(StatesGroup):
+    waiting_url     = State()
+    waiting_reason  = State()
+    waiting_comment = State()
+
+
+class AdminSubsSt(StatesGroup):
+    title   = State()
+    url     = State()
+    chat_id = State()
+
+
+class BroadcastSt(StatesGroup):
+    waiting_content     = State()
+    waiting_button_text = State()
+    waiting_button_url  = State()
+    confirm             = State()
+
+
+class AdminPremiumSt(StatesGroup):
+    waiting_uid_add = State()
+    waiting_plan    = State()
+    waiting_uid_rm  = State()
+
+
+# =====================================================================
+#                       ХЭНДЛЕРЫ ОСНОВНОГО БОТА
+# =====================================================================
+
+main_router = Router()
+
+
+@main_router.message(CommandStart())
+async def cmd_start(message: Message, state: FSMContext, bot: Bot):
+    await state.clear()
+    uid = message.from_user.id
+    await ensure_user(uid)
+    if uid not in ADMIN_IDS:
+        ok, missing = await check_user_subscriptions(bot, uid)
+        if not ok:
+            text, kb = render_op_screen(missing)
+            await message.answer(text, reply_markup=kb)
+            return
+    await message.answer(
+        "🥟 <b>Telegraph пирожки</b>\nВыбери действие:",
+        reply_markup=main_menu_kb())
+
+
+@main_router.callback_query(F.data == "back_main")
+async def cb_back_main(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await call.message.edit_text("🥟 <b>Telegraph пирожки</b>\nВыбери действие:",
+                                     reply_markup=main_menu_kb())
+    except TelegramBadRequest:
+        await call.message.answer("🥟 <b>Telegraph пирожки</b>",
+                                  reply_markup=main_menu_kb())
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "info")
+async def cb_info(call: CallbackQuery):
+    await call.message.edit_text(await get_info_text(), reply_markup=to_main_kb())
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "buy")
+async def cb_buy(call: CallbackQuery):
+    await call.message.edit_text("💳 <b>Выбери срок подписки:</b>",
+                                 reply_markup=buy_plan_kb())
+    await call.answer()
+
+
+@main_router.callback_query(F.data.startswith("plan:"))
+async def cb_plan(call: CallbackQuery):
+    plan = call.data.split(":")[1]
+    if plan not in PRICES_USD:
+        await call.answer("Неверный план"); return
+    await call.message.edit_text(
+        f"<b>Подписка {PLAN_LABELS[plan]}</b>\nВыбери способ оплаты:",
+        reply_markup=payment_method_kb(plan))
+    await call.answer()
+
+
+@main_router.callback_query(F.data.startswith("pay:crypto:"))
+async def cb_pay_crypto(call: CallbackQuery):
+    plan = call.data.split(":")[2]
+    amount = PRICES_USD[plan]
+    user_id = call.from_user.id
+    try:
+        inv = await crypto_create_invoice(amount, user_id, plan)
+    except Exception as e:
+        log.exception("CryptoBot invoice failed")
+        await call.answer(f"Ошибка: {e}", show_alert=True); return
+    invoice_id = str(inv["invoice_id"])
+    pay_url = inv.get("bot_invoice_url") or inv.get("pay_url")
+    await create_payment(invoice_id, user_id, "crypto", plan, pay_url)
+    msg = await call.message.edit_text(
+        f"💳 Счёт на {amount}$ создан.\nОплати по ссылке и нажми «Я оплатил».",
+        reply_markup=check_payment_kb(invoice_id, pay_url))
+    await set_payment_message(invoice_id, msg.message_id)
+    await call.answer()
+
+
+@main_router.callback_query(F.data.startswith("pay:stars:"))
+async def cb_pay_stars(call: CallbackQuery):
+    plan = call.data.split(":")[2]
+    stars = PRICES_STARS[plan]
+    user_id = call.from_user.id
+    invoice_id = secrets.token_hex(12)
+    payload = json.dumps({"invoice_id": invoice_id, "user_id": user_id, "plan": plan})
+    try:
+        pay_url = await stars_create_invoice_link(
+            title=f"Подписка {PLAN_LABELS[plan]}",
+            description=f"Telegraph пирожки — {PLAN_LABELS[plan]}",
+            payload=payload,
+            stars_amount=stars)
+    except Exception as e:
+        log.exception("Stars invoice failed")
+        await call.answer(f"Ошибка: {e}", show_alert=True); return
+    await create_payment(invoice_id, user_id, "stars", plan, pay_url)
+    msg = await call.message.edit_text(
+        f"⭐ Счёт на {stars} Stars создан.\nОплати по ссылке и нажми «Я оплатил».",
+        reply_markup=check_payment_kb(invoice_id, pay_url))
+    await set_payment_message(invoice_id, msg.message_id)
+    await call.answer()
+
+
+@main_router.callback_query(F.data.startswith("check:"))
+async def cb_check(call: CallbackQuery):
+    invoice_id = call.data.split(":", 1)[1]
+    row = await get_payment(invoice_id)
+    if not row:
+        await call.answer("Счёт не найден", show_alert=True); return
+    _, user_id, source, plan, status, pay_url, _msg_id = row
+    if status != "paid" and source == "crypto":
+        if await crypto_check_paid(invoice_id):
+            await mark_payment_paid(invoice_id)
+            status = "paid"
+    if status != "paid":
+        await call.answer("Оплата ещё не поступила", show_alert=True); return
+    await grant_subscription(user_id, plan)
+    try:
+        await call.message.delete()
+    except TelegramBadRequest:
+        pass
+    await call.bot.send_message(
+        user_id,
+        f"✅ Подписка <b>{PLAN_LABELS[plan]}</b> активирована. Можно отправлять пирожки!",
+        reply_markup=main_menu_kb())
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "send_pies")
+async def cb_send_pies(call: CallbackQuery, state: FSMContext, bot: Bot):
+    user_id = call.from_user.id
+    if user_id not in ADMIN_IDS:
+        ok, missing = await check_user_subscriptions(bot, user_id)
+        if not ok:
+            text, kb = render_op_screen(missing)
+            try:
+                await call.message.edit_text(text, reply_markup=kb)
+            except TelegramBadRequest:
+                await call.message.answer(text, reply_markup=kb)
+            await call.answer("Сначала подпишись на каналы", show_alert=True)
+            return
+    if not await is_subscribed(user_id):
+        await call.answer("Нужна активная подписка", show_alert=True)
+        await call.message.edit_text(
+            "❌ Чтобы отправлять пирожки, нужна активная подписка.",
+            reply_markup=buy_plan_kb())
+        return
+    remaining = await cooldown_remaining(user_id)
+    if remaining > 0:
+        await call.answer()
+        await call.message.edit_text(
+            f"⏳ Кулдаун ещё не прошёл.\n"
+            f"Подожди <b>{format_cooldown(remaining)}</b> до следующего запуска.",
+            reply_markup=to_main_kb())
+        return
+    await state.set_state(PieFlow.waiting_url)
+    await call.message.edit_text("🔗 Введи ссылку Telegraph для отправки пирожков:",
+                                 reply_markup=to_main_kb())
+    await call.answer()
+
+
+@main_router.message(PieFlow.waiting_url)
+async def on_url(message: Message, state: FSMContext):
+    url = message.text.strip()
+    if "telegra.ph" not in url:
+        await message.answer("❌ Это не похоже на ссылку Telegraph. Попробуй ещё раз.")
+        return
+    await state.update_data(url=url)
+    await state.set_state(PieFlow.waiting_reason)
+    await message.answer("Выбери причину:", reply_markup=reasons_kb())
+
+
+@main_router.callback_query(F.data.startswith("reason:"), PieFlow.waiting_reason)
+async def on_reason(call: CallbackQuery, state: FSMContext):
+    reason = call.data.split(":")[1]
+    await state.update_data(reason=reason)
+    if reason in ("personal_details", "illegal_drugs", "scam"):
+        await state.update_data(comment="")
+        await call.answer()
+        await start_broadcast(call.message, call.from_user.id, state)
+        return
+    await state.set_state(PieFlow.waiting_comment)
+    await call.message.edit_text(
+        "💬 Введи комментарий или отправь <code>-</code> чтобы пропустить:",
+        reply_markup=to_main_kb())
+    await call.answer()
+
+
+@main_router.message(PieFlow.waiting_comment)
+async def on_comment(message: Message, state: FSMContext):
+    text = message.text.strip()
+    await state.update_data(comment="" if text == "-" else text)
+    status_msg = await message.answer("⏳ Готовлю рассылку…")
+    await start_broadcast(status_msg, message.from_user.id, state)
+
+
+async def start_broadcast(status_message: Message, user_id: int, state: FSMContext):
+    data = await state.get_data()
+    url = data["url"]
+    reason = data["reason"]
+    comment = data.get("comment", "")
+    await state.clear()
+
+    if not await is_subscribed(user_id):
+        await status_message.edit_text("❌ Подписка истекла.", reply_markup=main_menu_kb())
+        return
+    remaining = await cooldown_remaining(user_id)
+    if remaining > 0:
+        await status_message.edit_text(
+            f"⏳ Кулдаун: {format_cooldown(remaining)}",
+            reply_markup=to_main_kb())
+        return
+
+    await set_last_pie_sent(user_id)
+    await status_message.edit_text("🥟 Отправка пирожков…\nУспешно: 0, Ошибка: 0")
+
+    last_text = {"v": ""}
+
+    async def on_progress(i: int, success: int, errors: int):
+        text = f"🥟 Отправка пирожков… ({i})\nУспешно: {success}, Ошибка: {errors}"
+        if text == last_text["v"]:
+            return
+        last_text["v"] = text
+        try:
+            await status_message.edit_text(text)
+        except TelegramBadRequest:
+            pass
+
+    try:
+        success, errors = await run_broadcast(url, reason, comment, on_progress)
+    except Exception as e:
+        log.exception("Broadcast crashed")
+        await status_message.edit_text(f"❌ Ошибка во время рассылки: {e}",
+                                       reply_markup=main_menu_kb())
+        return
+
+    await add_article_check(user_id, url)
+    await status_message.edit_text(
+        f"✅ Готово.\n"
+        f"Успешных пирожков {success}, неотправленных пирожков {errors}.\n"
+        f"Следующий запуск будет доступен через {COOLDOWN_MINUTES} минут.\n"
+        f"Бот продолжит наблюдать за статьёй и сообщит, если её удалят.",
+        reply_markup=main_menu_kb())
+
+
+# =====================================================================
+#                       OP: callback "Проверить подписку"
+# =====================================================================
+
+@main_router.callback_query(F.data == "subs:check")
+async def cb_subs_check(call: CallbackQuery, state: FSMContext, bot: Bot):
+    uid = call.from_user.id
+    if uid in ADMIN_IDS:
+        ok, missing = True, []
+    else:
+        ok, missing = await check_user_subscriptions(bot, uid)
+    if not ok:
+        text, kb = render_op_screen(missing)
+        try:
+            await call.message.edit_text(text, reply_markup=kb)
+        except TelegramBadRequest:
+            pass
+        await call.answer("Не все каналы подтверждены", show_alert=True)
+        return
+    await state.clear()
+    try:
+        await call.message.edit_text(
+            "✅ <b>Подписка подтверждена.</b>\n\n"
+            "🥟 <b>Telegraph пирожки</b>\nВыбери действие:",
+            reply_markup=main_menu_kb())
+    except TelegramBadRequest:
+        await call.message.answer("🥟 <b>Telegraph пирожки</b>",
+                                  reply_markup=main_menu_kb())
+    await call.answer("Подписка подтверждена")
+
+
+# =====================================================================
+#                            АДМИН-ПАНЕЛЬ
+# =====================================================================
+
+def kb_admin_panel() -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📢 Обязательная подписка", callback_data="am:subs")],
+        [InlineKeyboardButton(text="📣 Рассылка",             callback_data="am:bcst")],
+        [InlineKeyboardButton(text="📊 Статистика",            callback_data="am:stat")],
+        [InlineKeyboardButton(text="👑 Выдать подписку",       callback_data="am:psub:add"),
+         InlineKeyboardButton(text="🚫 Убрать подписку",       callback_data="am:psub:rm")],
+        [InlineKeyboardButton(text="✖ Закрыть",                callback_data="am:close")],
+    ])
+
+
+def kb_cancel(cb: str) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="✖ Отмена", callback_data=cb)],
+    ])
+
+
+async def _is_admin(uid: int) -> bool:
+    return uid in ADMIN_IDS
+
+
+@main_router.message(Command("admin"))
+async def cmd_admin(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    await state.clear()
+    await message.answer("🛠 <b>Админ-панель</b>", reply_markup=kb_admin_panel())
+
+
+@main_router.callback_query(F.data == "am:back")
+async def cb_am_back(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.clear()
+    try:
+        await call.message.edit_text("🛠 <b>Админ-панель</b>",
+                                     reply_markup=kb_admin_panel())
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "am:close")
+async def cb_am_close(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.clear()
+    try:
+        await call.message.delete()
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+# ---- am:stat ----
+
+@main_router.callback_query(F.data == "am:stat")
+async def cb_am_stat(call: CallbackQuery):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    async with aiosqlite.connect(DB_PATH) as db:
+        cur = await db.execute("SELECT COUNT(*) FROM users")
+        total_users = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM users WHERE subscription_expires_at > ?",
+            (datetime.utcnow().isoformat(),))
+        active_subs = (await cur.fetchone())[0]
+        cur = await db.execute("SELECT COUNT(*) FROM article_checks")
+        watching = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COUNT(*) FROM required_channels WHERE is_active=1")
+        chans = (await cur.fetchone())[0]
+        cur = await db.execute(
+            "SELECT COALESCE(SUM(total),0), COALESCE(SUM(success),0) "
+            "FROM broadcast_logs")
+        bc_total, bc_ok = await cur.fetchone()
+    text = (
+        "📊 <b>Статистика</b>\n\n"
+        f"👤 Пользователей: <b>{total_users}</b>\n"
+        f"💳 Активных подписок: <b>{active_subs}</b>\n"
+        f"👀 Под наблюдением чекера: <b>{watching}</b>\n"
+        f"📢 ОП-каналов: <b>{chans}</b>\n"
+        f"📣 Рассылок отправлено: <b>{bc_ok}/{bc_total}</b>"
+    )
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="◀ Назад", callback_data="am:back")],
+    ])
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+# ---- am:subs (ОП-каналы) ----
+
+async def _format_subs_admin() -> Tuple[str, InlineKeyboardMarkup]:
+    chans = await required_channels_get(active_only=False)
+    lines = ["📢 <b>Обязательная подписка</b>", ""]
+    if not chans:
+        lines.append("<i>Каналов пока нет.</i>")
+    else:
+        for c in chans:
+            mark = "🟢" if c["is_active"] else "🔴"
+            lines.append(
+                f"{mark} <b>{c['title']}</b> — <code>{c['chat_id']}</code>")
+    rows = [[InlineKeyboardButton(text="➕ Добавить канал",
+                                  callback_data="subs:add")]]
+    for c in chans:
+        toggle = "🔴 Откл." if c["is_active"] else "🟢 Вкл."
+        rows.append([
+            InlineKeyboardButton(text=f"{toggle} {c['title'][:20]}",
+                                 callback_data=f"subs:tog:{c['id']}"),
+            InlineKeyboardButton(text="🗑",
+                                 callback_data=f"subs:rm:{c['id']}"),
+        ])
+    rows.append([InlineKeyboardButton(text="◀ Назад", callback_data="am:back")])
+    return "\n".join(lines), InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@main_router.callback_query(F.data == "am:subs")
+async def cb_am_subs(call: CallbackQuery):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    text, kb = await _format_subs_admin()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "subs:add")
+async def cb_subs_add(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.set_state(AdminSubsSt.title)
+    try:
+        await call.message.edit_text(
+            "Введите <b>название</b> канала (как будет на кнопке):",
+            reply_markup=kb_cancel("am:subs"))
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.message(AdminSubsSt.title)
+async def subs_title(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    title = (message.text or "").strip()
+    if not title or len(title) > 50:
+        await message.answer("❌ Название от 1 до 50 символов.")
+        return
+    await state.update_data(_title=title)
+    await state.set_state(AdminSubsSt.url)
+    await message.answer(
+        "Теперь введите <b>ссылку</b> канала (https://t.me/...):",
+        reply_markup=kb_cancel("am:subs"))
+
+
+@main_router.message(AdminSubsSt.url)
+async def subs_url(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    url = (message.text or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")):
+        await message.answer("❌ Ссылка должна начинаться с http(s)://")
+        return
+    await state.update_data(_url=url)
+    await state.set_state(AdminSubsSt.chat_id)
+    await message.answer(
+        "Теперь введите <b>chat_id</b> канала "
+        "(например, <code>-1001234567890</code>) или <code>@username</code>.\n\n"
+        "Бот должен быть админом канала (или канал публичный) — "
+        "иначе он не сможет проверять подписку.",
+        reply_markup=kb_cancel("am:subs"))
+
+
+@main_router.message(AdminSubsSt.chat_id)
+async def subs_chat_id(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    chat_id = (message.text or "").strip()
+    if not chat_id:
+        await message.answer("❌ Пусто."); return
+    data = await state.get_data()
+    await required_channel_add(
+        data.get("_title", "Канал"),
+        data.get("_url", ""),
+        chat_id,
+        message.from_user.id)
+    await state.clear()
+    text, kb = await _format_subs_admin()
+    await message.answer("✅ Канал добавлен.\n\n" + text, reply_markup=kb)
+
+
+@main_router.callback_query(F.data.startswith("subs:rm:"))
+async def cb_subs_rm(call: CallbackQuery):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    try:
+        cid = int(call.data.split(":")[2])
+    except Exception:
+        await call.answer("Ошибка ID"); return
+    await required_channel_delete(cid)
+    text, kb = await _format_subs_admin()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await call.answer("Удалено")
+
+
+@main_router.callback_query(F.data.startswith("subs:tog:"))
+async def cb_subs_tog(call: CallbackQuery):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    try:
+        cid = int(call.data.split(":")[2])
+    except Exception:
+        await call.answer("Ошибка ID"); return
+    await required_channel_toggle(cid)
+    text, kb = await _format_subs_admin()
+    try:
+        await call.message.edit_text(text, reply_markup=kb)
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+# ---- am:bcst (рассылка) ----
+
+@main_router.callback_query(F.data == "am:bcst")
+async def cb_am_bcst(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.set_state(BroadcastSt.waiting_content)
+    try:
+        await call.message.edit_text(
+            "📣 <b>Рассылка</b>\n\n"
+            "Отправьте сообщение, которое нужно разослать всем пользователям.\n"
+            "Поддерживается текст, фото, видео, документ, gif — "
+            "с подписью и Telegram-форматированием.",
+            reply_markup=kb_cancel("bc:cancel"))
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "bc:cancel")
+async def cb_bc_cancel(call: CallbackQuery, state: FSMContext):
+    await state.clear()
+    try:
+        await call.message.edit_text("🛠 <b>Админ-панель</b>",
+                                     reply_markup=kb_admin_panel())
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.message(BroadcastSt.waiting_content)
+async def bc_got_content(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    await state.update_data(bc_chat_id=message.chat.id,
+                            bc_message_id=message.message_id)
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="Да",  callback_data="bc:btn:y"),
+         InlineKeyboardButton(text="Нет", callback_data="bc:btn:n")],
+        [InlineKeyboardButton(text="✖ Отмена", callback_data="bc:cancel")],
+    ])
+    await message.answer("Контент сохранён. Добавить URL-кнопку под рассылкой?",
+                         reply_markup=kb)
+
+
+@main_router.callback_query(F.data == "bc:btn:y")
+async def cb_bc_btn_y(call: CallbackQuery, state: FSMContext):
+    await state.set_state(BroadcastSt.waiting_button_text)
+    try:
+        await call.message.edit_text(
+            "Введите <b>текст</b> кнопки:",
+            reply_markup=kb_cancel("bc:cancel"))
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "bc:btn:n")
+async def cb_bc_btn_n(call: CallbackQuery, state: FSMContext):
+    await state.update_data(bc_btn_text=None, bc_btn_url=None)
+    await state.set_state(BroadcastSt.confirm)
+    await _bc_show_confirm(call.message, state, edit=True)
+    await call.answer()
+
+
+@main_router.message(BroadcastSt.waiting_button_text)
+async def bc_btn_text(message: Message, state: FSMContext):
+    txt = (message.text or "").strip()
+    if not txt or len(txt) > 64:
+        await message.answer("❌ Текст кнопки 1–64 символа."); return
+    await state.update_data(bc_btn_text=txt)
+    await state.set_state(BroadcastSt.waiting_button_url)
+    await message.answer("Введите <b>URL</b> кнопки (https://...):",
+                         reply_markup=kb_cancel("bc:cancel"))
+
+
+@main_router.message(BroadcastSt.waiting_button_url)
+async def bc_btn_url(message: Message, state: FSMContext):
+    url = (message.text or "").strip()
+    if not (url.startswith("http://") or url.startswith("https://")
+            or url.startswith("tg://")):
+        await message.answer("❌ Ссылка должна начинаться с http(s):// или tg://")
+        return
+    await state.update_data(bc_btn_url=url)
+    await state.set_state(BroadcastSt.confirm)
+    await _bc_show_confirm(message, state, edit=False)
+
+
+async def _bc_show_confirm(message: Message, state: FSMContext, edit: bool):
+    data = await state.get_data()
+    bt, bu = data.get("bc_btn_text"), data.get("bc_btn_url")
+    info = "Без кнопки." if not bt else f"Кнопка: «{bt}» → {bu}"
+    text = ("📣 <b>Подтверждение рассылки</b>\n\n"
+            f"{info}\n\n"
+            "Нажмите «Отправить», чтобы начать рассылку всем пользователям.")
+    rows = [[InlineKeyboardButton(text="🚀 Отправить", callback_data="bc:send")]]
+    if bt:
+        rows.append([InlineKeyboardButton(text="✏ Изменить кнопку",
+                                          callback_data="bc:edit")])
+    rows.append([InlineKeyboardButton(text="✖ Отмена", callback_data="bc:cancel")])
+    kb = InlineKeyboardMarkup(inline_keyboard=rows)
+    if edit:
+        try:
+            await message.edit_text(text, reply_markup=kb); return
+        except TelegramBadRequest:
+            pass
+    await message.answer(text, reply_markup=kb)
+
+
+@main_router.callback_query(F.data == "bc:edit")
+async def cb_bc_edit(call: CallbackQuery, state: FSMContext):
+    await state.set_state(BroadcastSt.waiting_button_text)
+    try:
+        await call.message.edit_text(
+            "Введите новый <b>текст</b> кнопки:",
+            reply_markup=kb_cancel("bc:cancel"))
+    except TelegramBadRequest:
+        pass
+    await call.answer()
+
+
+@main_router.callback_query(F.data == "bc:send")
+async def cb_bc_send(call: CallbackQuery, state: FSMContext, bot: Bot):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    data = await state.get_data()
+    src_chat_id = data.get("bc_chat_id")
+    src_msg_id  = data.get("bc_message_id")
+    bt, bu = data.get("bc_btn_text"), data.get("bc_btn_url")
+    if not src_chat_id or not src_msg_id:
+        await call.answer("Контент потерян, отмените и начните заново.",
+                          show_alert=True)
+        return
+    kb_inline = None
+    if bt and bu:
+        kb_inline = InlineKeyboardMarkup(inline_keyboard=[
+            [InlineKeyboardButton(text=bt, url=bu)]])
+
+    targets = await list_all_user_ids()
+    total = len(targets); ok = fail = blocked = 0
+    await call.answer("Стартуем рассылку…")
+    try:
+        await call.message.edit_text(f"🚀 Рассылка началась: 0/{total}")
+    except TelegramBadRequest:
+        pass
+
+    for i, uid in enumerate(targets, 1):
+        try:
+            await bot.copy_message(chat_id=uid, from_chat_id=src_chat_id,
+                                   message_id=src_msg_id, reply_markup=kb_inline)
+            ok += 1
+        except Exception as e:
+            es = str(e).lower()
+            if "blocked" in es or "forbidden" in es or "deactivated" in es:
+                blocked += 1
+            else:
+                fail += 1
+            log.info(f"broadcast fail uid={uid}: {e}")
+        if i % 25 == 0:
+            try:
+                await call.message.edit_text(f"🚀 Рассылка: {i}/{total}")
+            except TelegramBadRequest:
+                pass
+        await asyncio.sleep(0.05)
+
+    try:
+        await broadcast_log_add(call.from_user.id, total, ok, fail + blocked)
+    except Exception:
+        log.exception("broadcast_log_add failed")
+    await state.clear()
+    try:
+        await call.message.edit_text(
+            f"✅ <b>Рассылка завершена</b>\n\n"
+            f"Всего: {total}\n"
+            f"Успешно: {ok}\n"
+            f"Заблокирован/удалён: {blocked}\n"
+            f"Ошибок: {fail}",
+            reply_markup=kb_admin_panel())
+    except TelegramBadRequest:
+        pass
+
+
+# ---- am:psub:add — выдать подписку ----
+
+@main_router.callback_query(F.data == "am:psub:add")
+async def cb_psub_add_start(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.set_state(AdminPremiumSt.waiting_uid_add)
+    await call.message.edit_text(
+        "👑 <b>Выдать подписку</b>\n\nВведите Telegram ID пользователя:",
+        reply_markup=kb_cancel("am:back"))
+    await call.answer()
+
+
+@main_router.message(AdminPremiumSt.waiting_uid_add)
+async def psub_add_got_uid(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    raw = message.text.strip()
+    if not raw.lstrip("-").isdigit():
+        await message.answer("❌ Неверный ID. Введите числовой Telegram ID:",
+                             reply_markup=kb_cancel("am:back"))
+        return
+    await state.update_data(target_uid=int(raw))
+    kb = InlineKeyboardMarkup(inline_keyboard=[
+        [InlineKeyboardButton(text="📅 На сутки",  callback_data="psub:plan:day"),
+         InlineKeyboardButton(text="♾ Навсегда",   callback_data="psub:plan:forever")],
+        [InlineKeyboardButton(text="✖ Отмена",     callback_data="am:back")],
+    ])
+    await state.set_state(AdminPremiumSt.waiting_plan)
+    await message.answer(f"Выберите план для <code>{raw}</code>:", reply_markup=kb)
+
+
+@main_router.callback_query(F.data.startswith("psub:plan:"), AdminPremiumSt.waiting_plan)
+async def psub_add_got_plan(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    plan = call.data.split(":")[-1]
+    data = await state.get_data()
+    uid  = data["target_uid"]
+    await state.clear()
+    await grant_subscription(uid, plan)
+    label = PLAN_LABELS.get(plan, plan)
+    try:
+        await call.message.edit_text(
+            f"✅ Подписка <b>{label}</b> выдана пользователю <code>{uid}</code>.",
+            reply_markup=kb_admin_panel())
+    except TelegramBadRequest:
+        await call.message.answer(
+            f"✅ Подписка <b>{label}</b> выдана пользователю <code>{uid}</code>.",
+            reply_markup=kb_admin_panel())
+    await call.answer("Готово")
+
+
+# ---- am:psub:rm — убрать подписку ----
+
+@main_router.callback_query(F.data == "am:psub:rm")
+async def cb_psub_rm_start(call: CallbackQuery, state: FSMContext):
+    if not await _is_admin(call.from_user.id):
+        await call.answer(); return
+    await state.set_state(AdminPremiumSt.waiting_uid_rm)
+    await call.message.edit_text(
+        "🚫 <b>Убрать подписку</b>\n\nВведите Telegram ID пользователя:",
+        reply_markup=kb_cancel("am:back"))
+    await call.answer()
+
+
+@main_router.message(AdminPremiumSt.waiting_uid_rm)
+async def psub_rm_got_uid(message: Message, state: FSMContext):
+    if not await _is_admin(message.from_user.id):
+        return
+    raw = message.text.strip()
+    if not raw.lstrip("-").isdigit():
+        await message.answer("❌ Неверный ID. Введите числовой Telegram ID:",
+                             reply_markup=kb_cancel("am:back"))
+        return
+    uid = int(raw)
+    await state.clear()
+    await revoke_subscription(uid)
+    await message.answer(
+        f"✅ Подписка снята с пользователя <code>{uid}</code>.",
+        reply_markup=kb_admin_panel())
+
+
+# =====================================================================
+#                     ХЭНДЛЕРЫ STARS-БОТА
+# =====================================================================
+
+stars_router = Router()
+
+
+@stars_router.pre_checkout_query()
+async def on_pre_checkout(pcq: PreCheckoutQuery):
+    await pcq.answer(ok=True)
+
+
+@stars_router.message(F.successful_payment)
+async def on_stars_paid(message: Message):
+    sp = message.successful_payment
+    try:
+        info = json.loads(sp.invoice_payload)
+    except Exception:
+        log.warning("Bad stars payload: %s", sp.invoice_payload)
+        return
+    invoice_id = info.get("invoice_id")
+    user_id = info.get("user_id")
+    plan = info.get("plan")
+    if not (invoice_id and user_id and plan):
+        return
+    await mark_payment_paid(invoice_id)
+    log.info("Stars paid: invoice=%s user=%s plan=%s", invoice_id, user_id, plan)
+
+
+# =====================================================================
+#                           ENTRYPOINT
+# =====================================================================
+
+async def main():
+    await init_db()
+
+    main_bot = Bot(MAIN_BOT_TOKEN,
+                   default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+    stars_bot = Bot(STARS_BOT_TOKEN,
+                    default=DefaultBotProperties(parse_mode=ParseMode.HTML))
+
+    main_dp = Dispatcher(storage=MemoryStorage())
+    main_dp.include_router(main_router)
+
+    stars_dp = Dispatcher()
+    stars_dp.include_router(stars_router)
+
+    scheduler = AsyncIOScheduler()
+    scheduler.add_job(check_articles, "interval",
+                      hours=CHECKER_INTERVAL_HOURS, args=[main_bot],
+                      id="article_checker", max_instances=1, coalesce=True)
+    scheduler.start()
+    log.info("Checker scheduled every %s hours", CHECKER_INTERVAL_HOURS)
+
+    log.info("Starting bots…")
+    try:
+        await asyncio.gather(
+            main_dp.start_polling(
+                main_bot,
+                allowed_updates=main_dp.resolve_used_update_types()),
+            stars_dp.start_polling(
+                stars_bot,
+                allowed_updates=["pre_checkout_query", "message"]),
+        )
+    finally:
+        scheduler.shutdown(wait=False)
+        await main_bot.session.close()
+        await stars_bot.session.close()
+
 
 if __name__ == "__main__":
     try:
-        main()
-    except KeyboardInterrupt:
-        print(f"\n{Colors.RED}[!] Работа скрипта прервана пользователем.{Colors.END}")
+        asyncio.run(main())
+    except (KeyboardInterrupt, SystemExit):
+        log.info("Stopped by user")
